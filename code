@@ -1,0 +1,173 @@
+// server/server.js
+const express = require('express');
+const cors = require('cors');
+const http = require('http');
+const WebSocket = require('ws');
+
+const app = express();
+app.use(cors());
+const server = http.createServer(app);
+const wss = new WebSocket.Server({ server });
+
+const MAX_HISTORY = 100;
+const messageHistory = []; // in‑memory
+
+wss.on('connection', ws => {
+  console.log('Client connected');
+  // Send prior chat history:
+  ws.send(JSON.stringify({ type: 'history', data: messageHistory }));
+
+  ws.on('message', raw => {
+    try {
+      const { username, content } = JSON.parse(raw);
+      if (typeof username !== 'string' || !username.trim() ||
+          typeof content !== 'string' || !content.trim()) {
+        return;
+      }
+
+      const msg = {
+        id: Date.now(),
+        username: username.trim().slice(0, 30),
+        content: content.trim().slice(0, 500),
+        timestamp: new Date().toISOString()
+      };
+
+      messageHistory.push(msg);
+      if (messageHistory.length > MAX_HISTORY) {
+        messageHistory.shift();
+      }
+
+      const payload = JSON.stringify({ type: 'message', data: msg });
+      for (const client of wss.clients) {
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(payload);
+        }
+      }
+    } catch (_err) {
+      console.warn('Invalid message payload:', raw);
+    }
+  });
+
+  ws.on('close', () => console.log('Client disconnected'));
+});
+
+const PORT = process.env.PORT || 8080;
+server.listen(PORT, () => console.log(`Server listening on port ${PORT}`));
+
+
+
+// client/src/App.jsx
+import React, { useState, useEffect, useRef } from 'react';
+import './App.css';
+
+export default function App() {
+  const [username, setUsername] = useState('');
+  const [joined, setJoined] = useState(false);
+  const [input, setInput] = useState('');
+  const [messages, setMessages] = useState([]);
+  const wsRef = useRef(null);
+  const bottomRef = useRef();
+
+  useEffect(() => {
+    if (!joined) return;
+
+    const wsUrl = process.env.REACT_APP_WS_URL || 'ws://localhost:8080';
+    wsRef.current = new WebSocket(wsUrl);
+
+    wsRef.current.onopen = () => console.log('Connected to server');
+    wsRef.current.onmessage = e => {
+      try {
+        const msg = JSON.parse(e.data);
+        if (msg.type === 'history') {
+          setMessages(msg.data);
+        } else if (msg.type === 'message') {
+          setMessages(prev => [...prev, msg.data]);
+        }
+      } catch (err) {
+        console.error('Failed to parse message:', err);
+      }
+    };
+
+    wsRef.current.onerror = err => console.error('WebSocket error:', err);
+    wsRef.current.onclose = () => console.log('Connection closed');
+
+    return () => wsRef.current?.close();
+  }, [joined]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages]);
+
+  const send = () => {
+    if (!input.trim() || !wsRef.current) return;
+    wsRef.current.send(JSON.stringify({
+      username: username.trim(),
+      content: input.trim()
+    }));
+    setInput('');
+  };
+
+  if (!joined) {
+    return (
+      <div className="login-screen">
+        <div className="login-box">
+          <h2>Enter a username</h2>
+          <input
+            maxLength={30}
+            autoFocus
+            value={username}
+            onChange={e => setUsername(e.target.value)}
+            placeholder="e.g. Alice or Bob"
+          />
+          <button
+            disabled={!username.trim()}
+            onClick={() => setJoined(true)}
+          >
+            Join Chat
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="chat-container">
+      <header>
+        <h1>Chat Room</h1>
+        <span className="user-label">{username}</span>
+      </header>
+
+      <main className="messages">
+        {messages.map(m => (
+          <div
+            key={m.id}
+            className={
+              m.username === username.trim() ? 'message mine' : 'message'
+            }
+          >
+            <div className="meta">
+              <span className="user">{m.username}</span>
+              <span className="time">
+                {new Date(m.timestamp).toLocaleTimeString()}
+              </span>
+            </div>
+            <div className="body">{m.content}</div>
+          </div>
+        ))}
+        <div ref={bottomRef} />
+      </main>
+
+      <footer>
+        <input
+          value={input}
+          onChange={e => setInput(e.target.value)}
+          onKeyDown={e => e.key === 'Enter' && send()}
+          placeholder="Type a message..."
+        />
+        <button onClick={send} disabled={!input.trim()}>
+          Send
+        </button>
+      </footer>
+    </div>
+  );
+}
